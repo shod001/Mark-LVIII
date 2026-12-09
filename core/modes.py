@@ -85,3 +85,18 @@ def summary() -> str:
     return (f"silent replies {'ON' if silent() else 'off'}, "
             f"full access {'ON' if full_access() else 'off'}, "
             f"quiet job {'running' if quiet_task() else 'none'}")
+
+
+_SPEAK_RE = None
+
+
+def asks_to_speak(text: str) -> bool:
+    """True when the user is asking the assistant to use its voice again."""
+    global _SPEAK_RE
+    if _SPEAK_RE is None:
+        import re
+        _SPEAK_RE = re.compile(
+            r"(?i)\b(talk|speak|say (it|something)|out loud|unmute|stop (being )?(quiet|silent)"
+            r"|(exit|leave|end|stop) (the )?(quiet|silent)( mode)?)\b"
+            r"|اتكلم|اتكلّم|تكلم|كلمني|كلّمني|احكي|اطلع من|الكوايت|وضع الصمت|ارفع صوتك|طلع صوت")
+    return bool(_SPEAK_RE.search(text or ""))

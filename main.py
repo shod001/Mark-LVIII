@@ -2271,6 +2271,13 @@ class JarvisLive:
                                 in_buf.append(txt)
                                 self._last_user_speech = time.monotonic()
                                 self._recover_tries = 0   # the user spoke: new request
+                                # "Talk" / "اتكلم" during a quiet job: the user
+                                # wants the voice now. Waiting for the model to
+                                # call quiet_done left it mute through three
+                                # such requests.
+                                if _modes.quiet_task() and _modes.asks_to_speak(" ".join(in_buf)):
+                                    _modes.set_quiet_task(False)
+                                    self.ui.write_log("SYS: Quiet job ended — you asked me to talk.")
 
                         if sc.turn_complete:
                             if self._turn_done_event:
@@ -3498,24 +3505,44 @@ def main():
         print(f"[JARVIS] exit hop unavailable: {e!r}")
 
     def runner():
-        try:
-            ui.wait_for_api_key()
-            jarvis = JarvisLive(ui)
-            holder["jarvis"] = jarvis
-            asyncio.run(jarvis.run())
-        except KeyboardInterrupt:
-            print("\n🔴 Shutting down...")
-        except BaseException:
-            # A failure here used to leave the window on INITIALISING forever:
-            # the thread died, the HUD stayed up, and nothing was printed to the
-            # console the user could see. Say it out loud and in the log.
-            import traceback
-            traceback.print_exc()
+        import traceback
+        crash_log = Path.home() / ".cache" / "mark-jarvis" / "crash.log"
+        crashes = 0
+        while True:
             try:
-                ui.write_log("SYS: Startup failed — see the console for the traceback.")
-            except Exception:
-                pass
-            raise
+                if "jarvis" not in holder:
+                    ui.wait_for_api_key()
+                    holder["jarvis"] = JarvisLive(ui)
+                asyncio.run(holder["jarvis"].run())
+                return
+            except KeyboardInterrupt:
+                print("\n🔴 Shutting down...")
+                return
+            except BaseException:
+                # The engine thread dying used to leave a window that looked
+                # alive and no longer listened, with the reason only in a
+                # terminal nobody was watching. Keep the traceback in a file
+                # and bring the engine back.
+                crashes += 1
+                tb = traceback.format_exc()
+                print(tb)
+                try:
+                    crash_log.parent.mkdir(parents=True, exist_ok=True)
+                    with crash_log.open("a", encoding="utf-8") as fh:
+                        fh.write(f"\n=== {time.strftime('%Y-%m-%d %H:%M:%S')} ===\n{tb}")
+                except Exception:
+                    pass
+                started = "jarvis" in holder
+                try:
+                    ui.write_log(
+                        f"SYS: The voice engine crashed — restarting (details in {crash_log})."
+                        if started and crashes <= 5 else
+                        f"SYS: Startup failed — details in {crash_log}.")
+                except Exception:
+                    pass
+                if not started or crashes > 5:
+                    raise
+                time.sleep(3)
 
     threading.Thread(target=runner, daemon=True).start()
     ui.root.mainloop()

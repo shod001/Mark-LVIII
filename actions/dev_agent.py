@@ -80,6 +80,7 @@ def _parse_traceback(output: str, project_files: list[str]) -> tuple[str | None,
     pattern = re.compile(r'File ["\']([^"\']+\.py)["\'],\s+line\s+(\d+)', re.IGNORECASE)
     matches = pattern.findall(output)
 
+    matches += re.findall(r"([^\s:]+\.(?:ino|cpp|c|h|hpp)):(\d+):\d+:\s*(?:fatal )?error", output)
     for raw_path, line_str in reversed(matches):
         raw_name = Path(raw_path).name
         for pf in project_files:
@@ -89,11 +90,118 @@ def _parse_traceback(output: str, project_files: list[str]) -> tuple[str | None,
     return None, None
 
 
+# ── Arduino / microcontroller projects ──────────────────────────────────────
+# "Build me an Arduino car" used to become a Python program driving the board
+# over pyfirmata, which cannot run without the board and a Firmata sketch on
+# it — so the run step failed forever. An Arduino request now produces a real
+# sketch and is checked by compiling it with arduino-cli.
+_ARDUINO_WORDS = ("arduino", "ino", "esp32", "esp8266", "avr", "microcontroller")
+_FQBN_DEFAULT = {"esp32": "esp32:esp32:esp32", "esp8266": "esp8266:esp8266:generic"}
+
+
+def _is_arduino(language: str, description: str = "") -> bool:
+    lang = (language or "").lower()
+    if any(w in lang for w in _ARDUINO_WORDS):
+        return True
+    # The model often leaves language at its default; the request still says it.
+    return lang in ("", "python", "c", "c++", "cpp") and bool(
+        re.search(r"(?i)\barduino\b|\besp32\b|\besp8266\b|اردوينو|أردوينو", description or ""))
+
+
+def _arduino_fqbn(language: str, description: str) -> str:
+    text = f"{language} {description}".lower()
+    for key, fqbn in _FQBN_DEFAULT.items():
+        if key in text:
+            return fqbn
+    if "mega" in text:
+        return "arduino:avr:mega"
+    if "nano" in text:
+        return "arduino:avr:nano"
+    return "arduino:avr:uno"
+
+
+def _arduino_cli() -> str | None:
+    return shutil.which("arduino-cli") or (
+        str(Path.home() / ".local/bin/arduino-cli")
+        if (Path.home() / ".local/bin/arduino-cli").exists() else None)
+
+
+# ── Python environments for generated projects ──────────────────────────────
+# Projects used to install into JARVIS's own environment with `python -m pip`,
+# which does not exist there (it is a uv-made venv), so every install failed
+# and the fixer then rewrote working code around a missing package. Each
+# project now gets its own venv, made and filled with uv when it is present.
+_IMPORT_TO_PKG = {
+    "serial": "pyserial", "cv2": "opencv-python", "PIL": "pillow", "yaml": "pyyaml",
+    "sklearn": "scikit-learn", "bs4": "beautifulsoup4", "dotenv": "python-dotenv",
+    "pyfirmata": "pyfirmata2", "usb": "pyusb", "Crypto": "pycryptodome",
+    "skimage": "scikit-image", "gi": "PyGObject", "attr": "attrs",
+}
+
+
+def _uv() -> str | None:
+    return shutil.which("uv") or (
+        str(Path.home() / ".local/bin/uv") if (Path.home() / ".local/bin/uv").exists() else None)
+
+
+def _project_python(project_dir: Path) -> str:
+    """The project's own interpreter, creating its venv on first use."""
+    venv = project_dir / ".venv"
+    py = venv / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
+    if py.exists():
+        return str(py)
+    uv = _uv()
+    cmd = ([uv, "venv", "--quiet", "--python", sys.executable, str(venv)] if uv
+           else [sys.executable, "-m", "venv", str(venv)])
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+        if r.returncode == 0 and py.exists():
+            return str(py)
+        print(f"[DevAgent] venv creation failed: {(r.stderr or r.stdout)[:300]}")
+    except Exception as e:
+        print(f"[DevAgent] venv creation failed: {e}")
+    return sys.executable
+
+
+def _pip_install(packages: list[str], project_dir: Path, timeout: int = 180) -> tuple[bool, str]:
+    """Install into the project's venv. Returns (ok, message with the real error)."""
+    py = _project_python(project_dir)
+    uv = _uv()
+    cmd = ([uv, "pip", "install", "--python", py] if uv
+           else [py, "-m", "pip", "install"]) + list(packages)
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",
+                           errors="replace", timeout=timeout, cwd=str(project_dir))
+    except subprocess.TimeoutExpired:
+        return False, f"installing {', '.join(packages)} timed out"
+    except Exception as e:
+        return False, f"could not run the installer: {e}"
+    if r.returncode == 0:
+        return True, f"Installed: {', '.join(packages)}"
+    err = (r.stderr or r.stdout).strip().splitlines()
+    return False, " ".join(err[-3:])[:300] or f"installer exit code {r.returncode}"
+
+
+def _missing_package(output: str) -> str | None:
+    """The package a failed run is missing — from the traceback, or from the
+    program's own "pip install X" hint when it caught the ImportError itself."""
+    m = re.search(r"No module named ['\"]([A-Za-z0-9_\-\.]+)['\"]", output)
+    if m:
+        mod = m.group(1).split(".")[0]
+        return _IMPORT_TO_PKG.get(mod, mod.replace("_", "-"))
+    m = re.search(r"pip3? install ([A-Za-z0-9_\-\.\[\]]+)", output)
+    if m:
+        name = m.group(1)
+        return _IMPORT_TO_PKG.get(name, name)
+    return None
+
+
 def _classify_error(output: str) -> str:
 
     low = output.lower()
 
-    if any(x in low for x in ("no module named", "modulenotfounderror", "importerror")):
+    if any(x in low for x in ("no module named", "modulenotfounderror", "importerror")) \
+            or re.search(r"pip3? install \S+", low):
         return "dependency_error"
 
     if "syntaxerror" in low or "invalid syntax" in low:
@@ -132,7 +240,32 @@ class RateLimitError(Exception):
 def _plan_project(description: str, language: str) -> dict:
     model = _get_model(MODEL_PLANNER)
 
-    prompt = f"""You are a senior software architect. Create a minimal, complete file plan for this project.
+    if _is_arduino(language, description):
+        prompt = f"""You are a senior embedded developer. Plan an Arduino sketch for this project.
+
+Board/language: {language}
+Description: {description}
+
+Return ONLY valid JSON — no markdown, no explanation:
+{{
+  "project_name": "snake_case_name",
+  "entry_point": "snake_case_name.ino",
+  "files": [
+    {{"path": "config.h", "description": "pin numbers and tuning constants", "imports": []}},
+    {{"path": "snake_case_name.ino", "description": "setup() and loop()", "imports": ["config.h"]}}
+  ],
+  "dependencies": []
+}}
+
+Rules:
+1. This is C++ for the Arduino core, NOT Python. Never plan .py files.
+2. All files sit in ONE folder (no subfolders): one .ino named exactly like project_name, plus optional .h/.cpp files.
+3. "dependencies" lists only Arduino LIBRARY names from the Arduino Library Manager (e.g. "Servo", "NewPing"); leave it empty if the core is enough.
+4. List files in dependency order, the .ino last. Keep it minimal.
+
+JSON:"""
+    else:
+        prompt = f"""You are a senior software architect. Create a minimal, complete file plan for this project.
 
 Language: {language}
 Description: {description}
@@ -164,6 +297,7 @@ Critical rules:
 4. Entry point must be in the files list.
 5. Use relative paths only (e.g. "utils/helpers.py", not absolute paths).
 6. Standard library modules (os, sys, json, etc.) do NOT go in "dependencies".
+7. To talk to an Arduino from Python use pyfirmata2 (pyfirmata does not import on Python 3.11+) or pyserial.
 
 JSON:"""
 
@@ -205,7 +339,14 @@ def _write_file(
             dependency_context += f"\n\n--- {dep_path} (you must import from this) ---\n{code_snippet}"
 
     lang_rules = ""
-    if language.lower() == "python":
+    if _is_arduino(language, project_description):
+        lang_rules = """
+Arduino-specific rules:
+- This is C++ for the Arduino core. Use setup()/loop(), pinMode, digitalWrite, analogRead, analogWrite, millis().
+- Include project headers with #include "config.h"; every file is in the same folder.
+- Do not use Python, std::vector, exceptions or dynamic memory beyond what the board supports.
+- Must compile with arduino-cli for the chosen board."""
+    elif language.lower() == "python":
         lang_rules = """
 Python-specific rules:
 - Use type hints for all function signatures.
@@ -265,37 +406,24 @@ Code for {file_path}:"""
 def _install_dependencies(dependencies: list[str], project_dir: Path) -> str:
     if not dependencies:
         return "No external dependencies."
+    pkgs = [_IMPORT_TO_PKG.get(d.strip(), d.strip()) for d in dependencies if d.strip()]
+    ok, msg = _pip_install(pkgs, project_dir)
+    return msg if ok else f"Install FAILED: {msg}"
 
-    to_install = []
-    for dep in dependencies:
-        pkg_name = re.split(r"[>=<!]", dep)[0].strip()
-        result = subprocess.run(
-            [sys.executable, "-m", "pip", "show", pkg_name],
-            capture_output=True, text=True
-        )
-        if result.returncode != 0:
-            to_install.append(dep)
-        else:
-            print(f"[DevAgent] ✓ Already installed: {pkg_name}")
 
-    if not to_install:
-        return f"All dependencies already installed: {', '.join(dependencies)}"
-
-    print(f"[DevAgent] 📦 Installing: {to_install}")
+def _install_arduino_libs(libs: list[str]) -> str:
+    cli = _arduino_cli()
+    if not libs:
+        return "No Arduino libraries needed."
+    if not cli:
+        return "arduino-cli is not installed, so libraries were not installed."
     try:
-        result = subprocess.run(
-            [sys.executable, "-m", "pip", "install"] + to_install,
-            capture_output=True, text=True,
-            encoding="utf-8", errors="replace",
-            timeout=120, cwd=str(project_dir)
-        )
-        if result.returncode == 0:
-            return f"Installed: {', '.join(to_install)}"
-        return f"Install warning (non-fatal): {result.stderr[:200]}"
-    except subprocess.TimeoutExpired:
-        return "Dependency install timed out (non-fatal)."
+        r = subprocess.run([cli, "lib", "install", *libs], capture_output=True,
+                           text=True, timeout=180)
+        return (f"Arduino libraries installed: {', '.join(libs)}" if r.returncode == 0
+                else f"Arduino library install FAILED: {(r.stderr or r.stdout)[-300:]}")
     except Exception as e:
-        return f"Install error (non-fatal): {e}"
+        return f"Arduino library install FAILED: {e}"
 
 def _open_vscode(project_dir: Path) -> bool:
     vscode_candidates = [
@@ -321,9 +449,12 @@ def _open_vscode(project_dir: Path) -> bool:
 def _run_project(run_command: str, project_dir: Path, timeout: int = 30) -> str:
     print(f"[DevAgent] 🚀 Running: {run_command}")
     try:
-        parts = run_command.split()
-        if parts[0].lower() == "python":
-            parts[0] = sys.executable
+        import shlex
+        parts = shlex.split(run_command, posix=(sys.platform != "win32"))
+        if parts[0].lower() in ("python", "python3", "py"):
+            parts[0] = _project_python(project_dir)
+        elif parts[0] == "arduino-cli":
+            parts[0] = _arduino_cli() or "arduino-cli"
 
         result = subprocess.run(
             parts,
@@ -351,27 +482,14 @@ def _run_project(run_command: str, project_dir: Path, timeout: int = 30) -> str:
     except Exception as e:
         return f"Run error: {e}"
 
-def _try_auto_install(error_output: str, project_dir: Path) -> bool:
-    """If there is a ModuleNotFoundError, tries to auto-install the missing package."""
-    pattern = re.compile(
-        r"No module named ['\"]([a-zA-Z0-9_\-\.]+)['\"]", re.IGNORECASE
-    )
-    match = pattern.search(error_output)
-    if not match:
-        return False
-
-    pkg = match.group(1).replace("_", "-").split(".")[0]
+def _try_auto_install(error_output: str, project_dir: Path) -> tuple[str | None, bool, str]:
+    """Install the package a failed run is missing. Returns (package, ok, message)."""
+    pkg = _missing_package(error_output)
+    if not pkg:
+        return None, False, ""
     print(f"[DevAgent] 🔧 Auto-installing missing package: {pkg}")
-    try:
-        result = subprocess.run(
-            [sys.executable, "-m", "pip", "install", pkg],
-            capture_output=True, text=True,
-            encoding="utf-8", errors="replace",
-            timeout=60, cwd=str(project_dir)
-        )
-        return result.returncode == 0
-    except Exception:
-        return False
+    ok, msg = _pip_install([pkg], project_dir, timeout=120)
+    return pkg, ok, msg
 
 def _fix_files(
     error_output: str,
@@ -441,6 +559,8 @@ Rules:
 - Keep all existing correct logic — do not remove working features.
 - Ensure import paths match the actual project file structure exactly.
 - Do NOT introduce new bugs or remove error handling.
+- Never hide an error: do not turn a failed import or exception into a printed warning,
+  and do not delete the feature that fails. Fix the cause.
 
 Fixed code for {fix_path}:"""
 
@@ -500,6 +620,25 @@ def _build_project(
     run_command  = plan.get("run_command", f"python {entry_point}")
     dependencies = plan.get("dependencies", [])
 
+    arduino = _is_arduino(language, description)
+    if arduino:
+        # arduino-cli needs the folder and the .ino to share one name, and
+        # every file flat in that folder.
+        language = "Arduino C++"
+        entry_point = f"{proj_name}.ino"
+        flat = []
+        for f in files:
+            path = Path(str(f.get("path", ""))).name
+            if path.endswith(".ino"):
+                path = entry_point
+            if path and not path.endswith(".py") and path not in [x["path"] for x in flat]:
+                flat.append({**f, "path": path})
+        if entry_point not in [x["path"] for x in flat]:
+            flat.append({"path": entry_point, "description": "setup() and loop()", "imports": []})
+        files = flat
+        fqbn = _arduino_fqbn(plan.get("board", ""), description)
+        run_command = f"arduino-cli compile --fqbn {fqbn} {project_dir}"
+
     log(f"Project: {proj_name} | Files: {len(files)} | Entry: {entry_point}")
     with _state_lock:
         if _JOB:
@@ -557,10 +696,16 @@ def _build_project(
         if speak: speak(msg)
         return msg
 
+    if arduino and not _arduino_cli():
+        msg = (f"I wrote the Arduino sketch '{proj_name}', sir, but arduino-cli is not "
+               f"installed, so I could not compile it. It is saved at {project_dir}.")
+        if speak: speak(msg)
+        return msg
     if dependencies:
         _update("installing")
         log(f"Installing {', '.join(dependencies)}...")
-        install_result = _install_dependencies(dependencies, project_dir)
+        install_result = (_install_arduino_libs(dependencies) if arduino
+                          else _install_dependencies(dependencies, project_dir))
         log(install_result)
 
     _open_vscode(project_dir)
@@ -576,6 +721,9 @@ def _build_project(
 
         if not _has_error(last_output, run_command):
             msg = (
+                f"Arduino sketch '{proj_name}' compiles for {fqbn}, sir. "
+                f"Plug in the board to upload it. Saved to: {project_dir}"
+            ) if arduino else (
                 f"Project '{proj_name}' is working, sir. "
                 f"Built in {attempt} attempt{'s' if attempt > 1 else ''}. "
                 f"Saved to: {project_dir}"
@@ -587,13 +735,20 @@ def _build_project(
             break
 
         error_type = _classify_error(last_output)
-        if error_type == "dependency_error" and auto_installs < 3:
-            installed = _try_auto_install(last_output, project_dir)
-            if installed:
+        if error_type == "dependency_error" and not arduino and auto_installs < 3:
+            pkg, installed, why = _try_auto_install(last_output, project_dir)
+            if pkg and installed:
                 auto_installs += 1
-                log("Missing dependency installed, retrying...")
-                time.sleep(1)
+                log(f"Installed missing package {pkg}, retrying...")
                 continue
+            if pkg:
+                # Rewriting the code cannot install a package. Stop here and say
+                # what is really wrong instead of five rounds of "fixed".
+                log(f"Could not install {pkg}: {why}")
+                msg = (f"Project '{proj_name}' needs the package {pkg}, sir, and I could not "
+                       f"install it ({why}). The code is saved at {project_dir}.")
+                if speak: speak(msg)
+                return f"{msg}\n\nLast output:\n{last_output[:600]}"
 
         log(f"Fixing errors (type: {error_type})...")
         try:
@@ -1646,7 +1801,7 @@ TOOL = {
             },
             "language": {
                 "type": "STRING",
-                "description": "Programming language (default: python)"
+                "description": "Programming language (default: python). Use 'arduino' (or 'esp32') for any Arduino/microcontroller project — it writes a real sketch and compiles it"
             },
             "project_name": {
                 "type": "STRING",
