@@ -16,6 +16,7 @@ SAFETY, STATED PLAINLY
 import re
 import subprocess
 import sys
+import threading
 
 PLUGIN = {
     "name": "shell_commander",
@@ -31,7 +32,11 @@ PLUGIN = {
         "properties": {
             "command": {"type": "STRING", "description": "The exact command line to run"},
             "cwd": {"type": "STRING", "description": "Working directory (optional)"},
-            "timeout": {"type": "NUMBER", "description": "Seconds to wait (1-20, default 12)"},
+            "timeout": {"type": "NUMBER", "description": "Seconds to wait (1-20, default 12; up to 120 with full access)"},
+            "background": {"type": "BOOLEAN", "description": (
+                "Run a long job (installs, builds, downloads) in the background "
+                "for up to 30 minutes; you are told the result when it ends. "
+                "Needs full access.")},
         },
         "required": ["command"],
     },
@@ -69,6 +74,22 @@ def _run(command: str, cwd: str, timeout: int) -> str:
     return f"The command {status}. Output:\n{body}"
 
 
+def _background(command: str, cwd: str, player) -> None:
+    """Run a long command and hand its result back to the conversation."""
+    out = _run(command, cwd, 1800)
+    print(f"[Shell] background job finished: {command[:80]}")
+    if player is None:
+        return
+    try:
+        player.write_log(f"SYS: Background job finished — {command[:60]}")
+        cb = getattr(player, "on_text_command", None)
+        if cb:
+            cb(f"[SHELL_DONE] The background command `{command[:200]}` finished. "
+               f"Output:\n{out[-3000:]}")
+    except Exception as e:
+        print(f"[Shell] could not report the background job: {e}")
+
+
 def run(parameters: dict, player=None, session_memory=None) -> str:
     try:
         command = str(parameters.get("command") or "").strip()
@@ -82,8 +103,29 @@ def run(parameters: dict, player=None, session_memory=None) -> str:
             timeout = int(float(parameters.get("timeout") or 12))
         except (TypeError, ValueError):
             timeout = 12
-        timeout = max(1, min(20, timeout))
         cwd = str(parameters.get("cwd") or "").strip()
+        try:
+            from core import modes
+            full = modes.full_access()
+        except Exception:
+            full = False
+        timeout = max(1, min(120 if full else 20, timeout))
+
+        # A long job on its own thread, reported back when it ends. Only with
+        # full access: a background job cannot wait for an on-screen CONFIRM.
+        if str(parameters.get("background", "")).lower() in ("1", "true", "yes"):
+            if not full:
+                return ("Background jobs need full access. Ask the user to turn "
+                        "full access on, or run it in the foreground.")
+            threading.Thread(target=_background, args=(command, cwd, player),
+                             daemon=True, name="shell-bg").start()
+            if player:
+                try:
+                    player.write_log(f"SYS: Running in the background — {command[:80]}")
+                except Exception:
+                    pass
+            return ("Started in the background. You will get a [SHELL_DONE] "
+                    "message with the output when it finishes.")
 
         if _DESTRUCTIVE.search(command):
             from core import confirm

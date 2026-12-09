@@ -94,6 +94,7 @@ from core                      import undo as undo_stack
 from core                      import confirm as confirm_gate
 from core                      import audio_devices
 from core                      import lang as _lang
+from core                      import modes as _modes
 from core.action_loader        import discover_actions
 from core.clap                 import ClapDetector
 from core.echo                 import EchoGuard
@@ -557,6 +558,16 @@ TOOL_DECLARATIONS = [
         },
     },
 ]
+
+def _tool_failed(result) -> bool:
+    """Did a tool report that it did not do the job?"""
+    text = str(result or "")
+    if outcome.is_problem(text) and not text.startswith("status=ask "):
+        return True
+    return (text.startswith(("Tool '", "The command exited with code",
+                             "The command did not finish", "The command could not start"))
+            or (text.startswith("Tool ") and " failed" in text[:200]))
+
 
 class _ReconnectSignal(Exception):
     """Raised inside the session TaskGroup to force a clean, voluntary reconnect
@@ -1321,6 +1332,8 @@ class JarvisLive:
     def _on_text_command(self, text: str):
         if not self._loop or not self.session:
             return
+        if not str(text).startswith("["):
+            self._recover_tries = 0      # a new request from the user
         # Respect wake-word sleep: a typed command must not be answered while
         # asleep either (the sleep gate is not just for the mic). Wake first with
         # "Hey Jarvis" or the WAKE NOW button.
@@ -1914,6 +1927,22 @@ class JarvisLive:
         if not self.ui.muted:
             self.ui.set_state("LISTENING")
 
+        # Something did not work. Tell the model to find out why and try a
+        # different way — the user asked for an assistant that solves the
+        # problem instead of reporting it. Bounded per user turn, so a hopeless
+        # case ends in an honest report rather than a loop.
+        if _tool_failed(result) and name not in ("web_search", "assistant_mode"):
+            self._recover_tries = getattr(self, "_recover_tries", 0) + 1
+            if self._recover_tries <= 3:
+                result = (f"{result}\n[RECOVER {self._recover_tries}/3] This did not "
+                          f"work. Find out why: search the web for the exact error "
+                          f"if it is not obvious, then try a DIFFERENT fix or "
+                          f"approach (another tool, a shell command, installing what "
+                          f"is missing). Do not repeat the same call.")
+            else:
+                result = (f"{result}\n[RECOVER] Three different fixes have failed. "
+                          f"Stop and tell the user what you tried and what blocks it.")
+
         # How long the tool itself took. A long silence after a tool call is
         # either this number or the model's own time before and after it — and
         # without it the two look identical from the outside.
@@ -2241,6 +2270,7 @@ class JarvisLive:
                             if txt:
                                 in_buf.append(txt)
                                 self._last_user_speech = time.monotonic()
+                                self._recover_tries = 0   # the user spoke: new request
 
                         if sc.turn_complete:
                             if self._turn_done_event:
@@ -2391,6 +2421,17 @@ class JarvisLive:
                     ):
                         self.set_speaking(False)
                         self._turn_done_event.clear()
+                    continue
+
+                # Silent replies / a quiet job: the words still reach the chat
+                # log through the transcript, but nothing is played. The
+                # speaking flag stays down, so the microphone keeps listening.
+                if _modes.speaking_muted():
+                    while True:
+                        try:
+                            self.audio_in_queue.get_nowait()
+                        except asyncio.QueueEmpty:
+                            break
                     continue
 
                 self.set_speaking(True)

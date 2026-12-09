@@ -861,3 +861,23 @@ def get_security_scope() -> list[str]:
 def save_security_scope(targets: list[str]) -> None:
     clean = sorted({str(t).strip() for t in (targets or []) if str(t).strip()})
     _patch_config(security_scope=clean)
+
+
+# ── How the assistant behaves: silent replies, full access ────────────────────
+
+def get_silent_replies() -> bool:
+    """Answer in text on screen instead of out loud."""
+    return _as_bool(load_api_keys().get("silent_replies"), False)
+
+
+def save_silent_replies(enabled: bool) -> None:
+    _patch_config(silent_replies=bool(enabled))
+
+
+def get_full_access() -> bool:
+    """Run actions that normally wait for an on-screen CONFIRM straight away."""
+    return _as_bool(load_api_keys().get("full_access"), False)
+
+
+def save_full_access(enabled: bool) -> None:
+    _patch_config(full_access=bool(enabled))

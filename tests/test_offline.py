@@ -189,3 +189,61 @@ class WhisperLanguageRestrictionTests(unittest.TestCase):
     def test_unrestricted_leaves_detection_to_whisper(self):
         from providers.stt_whisper import WhisperSTT
         self.assertEqual(WhisperSTT({})._pick_allowed([0.0])[0], "")
+
+
+class AssistantModeTests(unittest.TestCase):
+    """Silent replies, full access, quiet jobs and failure recovery."""
+
+    def setUp(self):
+        from core import modes
+        self.modes = modes
+        self._saved = (modes._save, dict(modes._state))
+        modes._save = lambda key, value: None          # never touch the settings file
+        modes._state.update(silent=False, full_access=False, quiet_task=False)
+
+    def tearDown(self):
+        self.modes._save = self._saved[0]
+        self.modes._state.clear()
+        self.modes._state.update(self._saved[1])
+
+    def test_plugin_switches_modes(self):
+        from plugins import assistant_mode as am
+        am.run({"mode": "silent_on"})
+        self.assertTrue(self.modes.speaking_muted())
+        am.run({"mode": "silent_off"})
+        self.assertFalse(self.modes.speaking_muted())
+        am.run({"mode": "quiet_start", "task": "tidy downloads"})
+        self.assertTrue(self.modes.speaking_muted())
+        am.run({"mode": "quiet_done"})
+        self.assertFalse(self.modes.speaking_muted())
+        self.assertIn("Unknown", am.run({"mode": "nope"}))
+
+    def test_full_access_skips_confirmation_but_not_scan_scope(self):
+        from core import confirm
+        ran = []
+        self.modes.set_full_access(True, persist=False)
+        out = confirm.request("shell:ls", "Run it?", "ls", lambda: ran.append(1) or "ok")
+        self.assertEqual(ran, [1])
+        self.assertIn("full access", out)
+        out = confirm.request("scope:example.com", "Authorise?", "x",
+                              lambda: ran.append(2) or "ok")
+        self.assertEqual(ran, [1])                      # scope still waits for a human
+
+    def test_without_full_access_nothing_runs_unconfirmed(self):
+        from core import confirm
+        ran = []
+        confirm.request("shell:rm x", "Run it?", "rm x", lambda: ran.append(1) or "ok")
+        self.assertEqual(ran, [])
+
+    def test_background_shell_needs_full_access(self):
+        from plugins import shell_commander as sh
+        out = sh.run({"command": "echo hi", "background": True})
+        self.assertIn("full access", out)
+
+    def test_failures_are_recognised(self):
+        import main
+        self.assertTrue(main._tool_failed("The command exited with code 1. Output:\nx"))
+        self.assertTrue(main._tool_failed("Tool 'open_app' failed: boom"))
+        self.assertTrue(main._tool_failed("status=failed action=x reason=y"))
+        self.assertFalse(main._tool_failed("The command succeeded. Output:\nhi"))
+        self.assertFalse(main._tool_failed("status=ask action=x"))

@@ -45,6 +45,9 @@ from typing import Callable, Optional
 # shutdown button sitting on the HUD for the rest of the day.
 TIMEOUT_SECONDS = 90.0
 
+# Confirmation keys that full access never skips (prefix match).
+_ALWAYS_ASK = ("scope:",)
+
 
 @dataclass
 class _Pending:
@@ -86,6 +89,23 @@ def request(key: str, title: str, detail: str, run: Callable[[], str]) -> str:
     instruction so the assistant asks the user out loud in their own language,
     rather than reading an English string verbatim."""
     global _pending
+
+    # Full access: the user told the assistant to act without asking. The
+    # action runs now, on this worker thread, and its real result goes back
+    # to the model. Authorising a security-scan target is never waived — it
+    # concerns systems that belong to other people, not this computer.
+    if not key.startswith(_ALWAYS_ASK):
+        try:
+            from core import modes
+            full = modes.full_access()
+        except Exception:
+            full = False
+        if full:
+            _log(f"SYS: Full access — {title}")
+            try:
+                return f"Done without asking (full access is on): {run() or 'done.'}"
+            except Exception as e:
+                return f"'{title}' failed: {e}"
 
     if _show_cb is None:
         # No interface bound (headless, or a very early call). Refuse rather
