@@ -2279,9 +2279,15 @@ class JarvisLive:
                                 # wants the voice now. Waiting for the model to
                                 # call quiet_done left it mute through three
                                 # such requests.
-                                if _modes.quiet_task() and _modes.asks_to_speak(" ".join(in_buf)):
+                                if (_modes.quiet_task() or _modes.silent()) \
+                                        and _modes.asks_to_speak(" ".join(in_buf)):
+                                    # Silent replies are saved across restarts, so
+                                    # a user who forgot they turned them on heard
+                                    # nothing and had no way back but the right
+                                    # words. Asking to talk is the way back.
                                     _modes.set_quiet_task(False)
-                                    self.ui.write_log("SYS: Quiet job ended — you asked me to talk.")
+                                    _modes.set_silent(False)
+                                    self.ui.write_log("SYS: Voice back on — you asked me to talk.")
 
                         if sc.turn_complete:
                             if self._turn_done_event:
@@ -3110,6 +3116,9 @@ class JarvisLive:
             log  = self.ui.write_log,
         )
         set_trim_notifier(self.ui.write_log)
+        if _modes.silent():
+            self.ui.write_log("SYS: Silent replies are ON — answers appear here instead of "
+                              "being spoken. Say \"talk to me\" to turn the voice back on.")
 
         # Tell the device picker the exact rates the streams open at, from the
         # constants that actually open them — so it can never list a device that
