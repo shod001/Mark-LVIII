@@ -644,6 +644,9 @@ class JarvisLive:
         self._barge_in             = get_barge_in_enabled()
         self._barge_run            = 0       # consecutive "that's the user" blocks
         self._barge_buf            = _deque(maxlen=16)   # ~1 s of mic while speaking
+        self._barge_win            = _deque(maxlen=13)   # recent voice/no-voice verdicts
+        self._mic_calls            = 0       # mic callbacks seen (diagnostics)
+        self._mic_sent             = 0       # mic blocks queued for the model
         self._barge_stats          = dict.fromkeys(
             ("blocks", "nohist", "max_lvl", "voice", "best_run", "max_res"), 0)
         # `stream.write()` returns when the buffer accepts the audio, not when the
@@ -1952,6 +1955,7 @@ class JarvisLive:
         loop = asyncio.get_event_loop()
 
         def callback(indata, frames, time_info, status):
+            self._mic_calls += 1
             # ── Wake-word gate ───────────────────────────────────────────────
             # While asleep, the mic audio NEVER goes to Gemini (nothing is
             # streamed, so JARVIS can't respond to speech not addressed to it and
@@ -2000,14 +2004,24 @@ class JarvisLive:
                         return
                     _lvl = _pcm_level(indata)
                     st["max_lvl"] = max(st["max_lvl"], _lvl)
-                    if self._echo.is_user_speech(indata, SEND_SAMPLE_RATE, _lvl):
-                        self._barge_run += 1
-                        st["voice"] += 1
-                    else:
-                        self._barge_run = 0
-                    st["best_run"] = max(st["best_run"], self._barge_run)
+                    voice = self._echo.is_user_speech(indata, SEND_SAMPLE_RATE, _lvl)
+                    st["voice"] += int(voice)
+                    # Speech is not a solid wall of sound: syllables leave gaps
+                    # of a block or two, and demanding an unbroken run reset the
+                    # count over and over (logs showed 4/5 again and again while
+                    # the user was talking). Count voice blocks in a short
+                    # sliding window instead; JARVIS's own echo almost never
+                    # passes the guard, so a majority of the window is safe.
+                    win = self._barge_win
+                    win.append(voice)
+                    need, span = ((5, 8) if self._echo.required_blocks <= 5
+                                  else (8, 13))
+                    recent = sum(list(win)[-span:])
+                    self._barge_run = recent
+                    st["best_run"] = max(st["best_run"], recent)
                     st["max_res"] = max(st["max_res"], 1.0 - self._echo.last_similarity)
-                    if self._barge_run >= self._echo.required_blocks:
+                    if recent >= need:
+                        win.clear()
                         self._barge_run = 0
                         pending = list(self._barge_buf)
                         self._barge_buf.clear()
@@ -2017,13 +2031,14 @@ class JarvisLive:
                 return
             if self._barge_buf:
                 self._barge_buf.clear()
+                self._barge_win.clear()
                 self._barge_run = 0
                 st = self._barge_stats
                 if st["blocks"] > 8:
                     print(f"[Barge] reply over: {st['blocks']} mic blocks, "
                           f"loudest mic {st['max_lvl']:.2f} (needs >{0.06}), "
-                          f"voice-blocks {st['voice']}, best run {st['best_run']}"
-                          f"/{self._echo.required_blocks}, max residual {st['max_res']:.2f} "
+                          f"voice-blocks {st['voice']}, best window {st['best_run']}"
+                          f"/{5 if self._echo.required_blocks <= 5 else 8}, max residual {st['max_res']:.2f} "
                           f"vs threshold {self._echo.threshold:.2f}, "
                           f"echo floor {self._echo.floor:.2f}, no-playback {st['nohist']}")
                 self._barge_stats = dict.fromkeys(st, 0)
@@ -2054,6 +2069,7 @@ class JarvisLive:
             
             if not self.ui.muted and not self._phone_active:
                 data = indata.tobytes()
+                self._mic_sent += 1
                 loop.call_soon_threadsafe(
                     self.out_queue.put_nowait,
                     {"data": data, "mime_type": "audio/pcm"}
@@ -2292,6 +2308,15 @@ class JarvisLive:
                         await self._flush_pending_vision()
         except Exception as e:
             print(f"[JARVIS] ❌ Recv: {e}")
+            if "inactivity" in str(e):
+                # The server heard nothing for too long. Say which gate held the
+                # microphone back, so the next report points at the cause.
+                with self._speaking_lock:
+                    _spk = self._is_speaking
+                print(f"[Mic] callbacks {self._mic_calls}, sent {self._mic_sent} | "
+                      f"speaking={_spk} muted={self.ui.muted} phone={self._phone_active} "
+                      f"wake={self._wake_enabled} awake={getattr(self, '_awake', None)} "
+                      f"ptt={self._ptt_enabled} tail={self._tail_active()}")
             traceback.print_exc()
             raise
 
