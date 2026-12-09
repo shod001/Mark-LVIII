@@ -170,3 +170,22 @@ class EchoShapeTests(unittest.TestCase):
         self.assertGreater(g.last_similarity, 0.5)      # it really compared
         user = (echo[:, 0] + tone(2200, 0.3) + tone(3500, 0.2)).reshape(-1, 1)
         self.assertTrue(all(g.is_user_speech(user, sr, lvl(user)) for _ in range(6)))
+
+
+class WhisperLanguageRestrictionTests(unittest.TestCase):
+    def test_arabic_misheard_as_urdu_is_kept_arabic(self):
+        """Offline detection must choose between English and Arabic only."""
+        from providers.stt_whisper import WhisperSTT
+        stt = WhisperSTT({"backend": "local", "allowed_languages": ["en", "ar"]})
+
+        class Fake:
+            def detect_language(self, audio=None):
+                return "ur", 0.6, [("ur", 0.6), ("ar", 0.3), ("en", 0.1)]
+        stt._model = Fake()
+        code, conf = stt._pick_allowed([0.0] * 16000)
+        self.assertEqual(code, "ar")
+        self.assertGreater(conf, 0.7)
+
+    def test_unrestricted_leaves_detection_to_whisper(self):
+        from providers.stt_whisper import WhisperSTT
+        self.assertEqual(WhisperSTT({})._pick_allowed([0.0])[0], "")

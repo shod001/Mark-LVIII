@@ -2890,6 +2890,18 @@ class JarvisLive:
                     cfg["voice"] = "en_US-lessac-medium"
             if pid == pipe["stt"] and pid == "whisper" and not cfg.get("backend"):
                 cfg["backend"] = "local"
+            if pid == pipe["stt"] and pid == "whisper":
+                # Follow the app's language policy offline too: 'auto' means
+                # English or Arabic, never a third language Whisper guessed.
+                try:
+                    from memory.config_manager import get_language_mode
+                    mode = get_language_mode()
+                except Exception:
+                    mode = "auto"
+                if mode in ("en", "ar") and not cfg.get("language"):
+                    cfg["language"] = mode
+                elif not cfg.get("allowed_languages"):
+                    cfg["allowed_languages"] = ["en", "ar"]
             return cfg
         return pipe, cfg_for
 

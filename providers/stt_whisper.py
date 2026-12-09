@@ -83,6 +83,14 @@ class WhisperSTT:
         self.model_name = (cfg.get("model") or DEFAULT_MODEL).strip()
         self.device = (cfg.get("device") or "cpu").strip().lower()
         self.language = (cfg.get("language") or "").strip()
+        # Languages detection may choose from, e.g. ["en", "ar"]. Empty = any.
+        # Whisper's own detection picks among ~100 languages, and on a small
+        # CPU model Arabic often scores as Urdu or Persian — which the voice
+        # then ignored, so the assistant answered Arabic in English.
+        allowed = cfg.get("allowed_languages") or []
+        if isinstance(allowed, str):
+            allowed = [a for a in allowed.replace(",", " ").split() if a]
+        self.allowed = [str(a).strip().lower() for a in allowed if str(a).strip()]
         self.base_url = (cfg.get("base_url") or "").strip()
         self.api_key = (cfg.get("api_key") or "").strip()
         self.download_root = (cfg.get("download_root") or "").strip() or None
@@ -134,10 +142,33 @@ class WhisperSTT:
                     f"{_threads()} threads)")
             return self._model
 
+    def _pick_allowed(self, samples):
+        """Detect the language, but only among `self.allowed`.
+
+        Returns (code, confidence) where confidence is renormalised over the
+        allowed set, or ("", 0.0) when detection is not restricted or fails."""
+        if self.language or len(self.allowed) < 2:
+            return "", 0.0
+        try:
+            _, _, probs = self._model.detect_language(audio=samples)
+            scores = {c: 0.0 for c in self.allowed}
+            for code, pr in probs:
+                if code in scores:
+                    scores[code] += float(pr)
+            total = sum(scores.values())
+            if total <= 0:
+                return "", 0.0
+            code = max(scores, key=scores.get)
+            return code, scores[code] / total
+        except Exception as e:
+            print(f"[STT] language restriction skipped: {e}")
+            return "", 0.0
+
     def _transcribe_blocking(self, samples) -> str:
+        forced, forced_conf = self._pick_allowed(samples)
         segments, info = self._model.transcribe(
             samples,
-            language=self.language or None,     # None = detect it
+            language=self.language or forced or None,     # None = detect it
             beam_size=1,          # greedy: a voice command is short and beam
                                   # search costs multiples of the time for an
                                   # accuracy gain that does not show up here
@@ -149,11 +180,14 @@ class WhisperSTT:
         )
         # The work happens HERE — `segments` is a generator.
         text = " ".join(s.text.strip() for s in segments).strip()
-        self._accept_language(
-            str(getattr(info, "language", "") or ""),
-            float(getattr(info, "language_probability", 0.0) or 0.0),
-            text,
-        )
+        if forced:
+            self._accept_language(forced, forced_conf, text)
+        else:
+            self._accept_language(
+                str(getattr(info, "language", "") or ""),
+                float(getattr(info, "language_probability", 0.0) or 0.0),
+                text,
+            )
         return text
 
     # How sure Whisper has to be, and how much it has to have heard, before the
