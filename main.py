@@ -95,6 +95,10 @@ from core                      import confirm as confirm_gate
 from core                      import audio_devices
 from core                      import lang as _lang
 from core                      import modes as _modes
+# Under Wayland, pyautogui's clicks and keys reach nothing; core.wlinput takes
+# its place for every tool (ydotool + wtype + grim). No-op elsewhere.
+from core                      import wlinput as _wlinput
+_wlinput.install()
 from core.action_loader        import discover_actions
 from core.clap                 import ClapDetector
 from core.echo                 import EchoGuard

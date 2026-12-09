@@ -46,7 +46,7 @@ from typing import Callable, Optional
 TIMEOUT_SECONDS = 90.0
 
 # Confirmation keys that full access never skips (prefix match).
-_ALWAYS_ASK = ("scope:",)
+_ALWAYS_ASK = ("scope:", "mail:")   # mail: sending email in the user's name
 
 
 @dataclass

@@ -243,6 +243,10 @@ def pointer_available() -> tuple[bool, str]:
     failure this distinction exists to prevent.
     """
     if _WAYLAND:
+        from core import wlinput
+        if wlinput.usable() and wlinput._ensure_daemon():
+            # ydotool drives a virtual mouse through /dev/uinput.
+            return _permitted()
         return False, (
             "this Wayland session lets the assistant type and press keys "
             "through wtype, but it does not let one program move the mouse, "

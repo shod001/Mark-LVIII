@@ -881,3 +881,18 @@ def get_full_access() -> bool:
 
 def save_full_access(enabled: bool) -> None:
     _patch_config(full_access=bool(enabled))
+
+
+# ── Mail ───────────────────────────────────────────────────────────────────
+# The Gmail App Password is typed by the user into `scripts/mail_setup.py`
+# (getpass), never spoken and never seen by a model.
+def get_gmail_account() -> tuple[str, str]:
+    """(address, app_password); empty strings when not set up."""
+    cfg = load_api_keys()
+    return (str(cfg.get("gmail_address") or "").strip(),
+            str(cfg.get("gmail_app_password") or "").replace(" ", "").strip())
+
+
+def save_gmail_account(address: str, app_password: str) -> None:
+    _patch_config(gmail_address=address.strip(),
+                  gmail_app_password=app_password.replace(" ", "").strip())
