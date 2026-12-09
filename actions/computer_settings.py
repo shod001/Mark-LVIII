@@ -1,5 +1,6 @@
 #computer_settings.py
 import json
+import os
 import re
 import shutil
 import sys
@@ -648,6 +649,18 @@ def take_screenshot():
     elif _OS == "Darwin":
         pyautogui.hotkey("command", "shift", "3")
     else:
+        # Wayland ignores synthetic key presses and has no scrot/import, so the
+        # old fallback silently did nothing. grim captures through the
+        # compositor; save to ~/Pictures/Screenshots and report where.
+        import time as _t
+        if os.environ.get("WAYLAND_DISPLAY") and shutil.which("grim"):
+            folder = Path.home() / "Pictures" / "Screenshots"
+            folder.mkdir(parents=True, exist_ok=True)
+            path = folder / _t.strftime("Screenshot_%Y-%m-%d_%H-%M-%S.png")
+            r = subprocess.run(["grim", str(path)], capture_output=True, text=True, timeout=10)
+            if r.returncode != 0 or not path.exists():
+                raise RuntimeError(f"grim failed: {(r.stderr or '').strip() or r.returncode}")
+            return str(path)
         for cmd in [["scrot"], ["gnome-screenshot"], ["import", "-window", "root", "screenshot.png"]]:
             if subprocess.run(["which", cmd[0]], capture_output=True).returncode == 0:
                 subprocess.Popen(cmd)
@@ -1204,9 +1217,11 @@ def computer_settings(
             func(step)
         else:
             for i in range(times):
-                func()
+                res = func()
                 if i + 1 < times:
                     time.sleep(0.08)
+            if action == "screenshot" and isinstance(res, str) and res:
+                return outcome.done("computer_settings", wanted="screenshot", saved_to=res)
     except Exception as e:
         print(f"[Settings] Action failed ({action}): {e}")
         return outcome.failed("computer_settings", f"it failed: {e}",

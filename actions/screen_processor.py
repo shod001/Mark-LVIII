@@ -9,6 +9,7 @@ main Gemini Live session; there is no separate vision session here.
 from __future__ import annotations
 
 import io
+import os
 import json
 import sys
 from pathlib import Path
@@ -90,6 +91,16 @@ def _compress(img_bytes: bytes, source_format: str = "PNG") -> tuple[bytes, str]
 
 
 def _capture_screen() -> tuple[bytes, str]:
+
+    # On Wayland (niri, GNOME, KDE, sway...) mss goes through XWayland and gets
+    # a solid black frame — the model was shown black and described nothing.
+    # core.screenview captures through grim there, and through mss elsewhere.
+    if os.environ.get("WAYLAND_DISPLAY"):
+        from core import screenview
+        image, _rect, _scale = screenview.capture()
+        buf = io.BytesIO()
+        image.save(buf, format="PNG")
+        return _compress(buf.getvalue(), "PNG")
 
     if not _MSS:
         raise RuntimeError("mss is not installed. Run: pip install mss")
